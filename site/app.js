@@ -1,5 +1,5 @@
 const AUD = new Intl.NumberFormat("en-AU", { style: "currency", currency: "AUD", maximumFractionDigits: 0 });
-const STORAGE_KEY = "south-island-roadie-2026-v3";
+const STORAGE_KEY = "south-island-roadie-2026-v4";
 const NZD_TO_AUD = 0.83;
 
 const DEFAULT_STATE = {
@@ -86,26 +86,35 @@ const STOP_PRESETS = {
 };
 
 let state = loadState();
-let routePoints = [];
-let routeStopIndices = [];
 let selectedStop = Math.min(state.selectedStop || 0, state.stops.length - 1);
 let currentCarStop = selectedStop;
+let roadMap;
+let carMarker;
+let carImage;
 let mapReady = false;
+let routeCoordinates = [];
+let routeStopIndices = [];
+let stopMarkers = [];
+let activeRouteSignature = "";
 let drivingAll = false;
+let animationSerial = 0;
+let satelliteVisible = true;
 
-const mapSvg = document.getElementById("route-map");
-const markerLayer = document.getElementById("marker-layer");
-const islandLayer = document.getElementById("island-layer");
-const terrainLayer = document.getElementById("terrain-layer");
-const routeLine = document.getElementById("route-line");
-const routeShadow = document.getElementById("route-shadow");
-const car = document.getElementById("route-car");
-const BOUNDS = { minLon: 166.15, maxLon: 171.45, minLat: -46.95, maxLat: -42.75, width: 760, height: 720 };
+const FALLBACK_LEGS = {
+  "queenstown-arrival>te-anau": [[168.6626,-45.0312],[168.50,-45.22],[168.33,-45.34],[168.18,-45.56],[167.94,-45.66],[167.718,-45.4145]],
+  "te-anau>milford": [[167.718,-45.4145],[167.82,-45.24],[167.70,-45.10],[167.91,-44.90],[167.87,-44.73],[167.9256,-44.6716]],
+  "milford>wanaka": [[167.9256,-44.6716],[167.87,-44.73],[167.91,-44.90],[167.70,-45.10],[167.718,-45.4145],[168.18,-45.56],[168.33,-45.34],[168.66,-45.03],[168.82,-44.99],[169.03,-44.93],[169.23,-44.75],[169.136,-44.694]],
+  "wanaka>aoraki": [[169.136,-44.694],[169.31,-44.70],[169.42,-44.84],[169.64,-44.58],[169.96,-44.49],[170.10,-44.26],[170.18,-44.17],[170.096,-44.0047]],
+  "aoraki>tekapo": [[170.096,-44.0047],[170.18,-44.17],[170.10,-44.26],[170.25,-44.20],[170.4771,-44.0046]],
+  "tekapo>queenstown-finale": [[170.4771,-44.0046],[170.25,-44.20],[169.96,-44.49],[169.64,-44.58],[169.42,-44.84],[169.20,-45.05],[168.92,-45.02],[168.6626,-45.0312]]
+};
 
 function deepCopy(value) { return JSON.parse(JSON.stringify(value)); }
 function money(value) { return AUD.format(Math.round(Number(value) || 0)); }
 function slug(value) { return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""); }
 function clamp(value, min, max) { return Math.max(min, Math.min(max, value)); }
+function routeSignature() { return state.stops.map(stop => `${stop.id}:${stop.coord.join(",")}`).join("|"); }
+function routeFeature(coordinates) { return { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates } }; }
 
 function loadState() {
   const fromLink = window.location.hash.startsWith("#plan=") ? decodePlan(window.location.hash.slice(6)) : null;
@@ -146,164 +155,272 @@ function decodePlan(encoded) {
   } catch (_) { return null; }
 }
 
-function project([lon, lat]) {
-  return [
-    ((lon - BOUNDS.minLon) / (BOUNDS.maxLon - BOUNDS.minLon)) * BOUNDS.width,
-    ((BOUNDS.maxLat - lat) / (BOUNDS.maxLat - BOUNDS.minLat)) * BOUNDS.height
-  ];
+function fallbackRoute() {
+  const coordinates = [];
+  for (let index = 0; index < state.stops.length - 1; index++) {
+    const from = state.stops[index];
+    const to = state.stops[index + 1];
+    const leg = FALLBACK_LEGS[`${from.id}>${to.id}`] || [from.coord, to.coord];
+    coordinates.push(...(index ? leg.slice(1) : leg));
+  }
+  return coordinates;
 }
 
-function geometryPath(feature) {
-  const polygons = feature.geometry.type === "MultiPolygon" ? feature.geometry.coordinates : [feature.geometry.coordinates];
-  return polygons.map(polygon => polygon.map(ring => ring.map((point, index) => {
-    const [x, y] = project(point);
-    return `${index ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`;
-  }).join("") + "Z").join("")).join("");
+function findStopIndices() {
+  let searchFrom = 0;
+  routeStopIndices = state.stops.map((stop, stopIndex) => {
+    if (stopIndex === state.stops.length - 1) return routeCoordinates.length - 1;
+    let bestIndex = searchFrom;
+    let bestDistance = Infinity;
+    for (let index = searchFrom; index < routeCoordinates.length; index++) {
+      const point = routeCoordinates[index];
+      const distance = Math.pow((point[0] - stop.coord[0]) * .72, 2) + Math.pow(point[1] - stop.coord[1], 2);
+      if (distance < bestDistance) { bestDistance = distance; bestIndex = index; }
+      if (bestDistance < .000002 && index > bestIndex + 40) break;
+    }
+    searchFrom = Math.min(bestIndex + 1, routeCoordinates.length - 1);
+    return bestIndex;
+  });
+}
+
+async function loadRoadRoute() {
+  let distanceKm = 1220;
+  try {
+    const waypoints = state.stops.map(stop => stop.coord.join(",")).join(";");
+    const response = await fetch(`https://router.project-osrm.org/route/v1/driving/${waypoints}?overview=full&geometries=geojson&steps=false`);
+    if (!response.ok) throw new Error("route unavailable");
+    const result = await response.json();
+    if (result.code !== "Ok" || !result.routes?.[0]?.geometry?.coordinates?.length) throw new Error("route unavailable");
+    routeCoordinates = result.routes[0].geometry.coordinates;
+    distanceKm = Math.round(result.routes[0].distance / 10000) * 10;
+  } catch (_) {
+    routeCoordinates = fallbackRoute();
+  }
+  findStopIndices();
+  document.getElementById("route-distance").textContent = distanceKm.toLocaleString("en-AU");
+  const fuel = state.budget.find(item => item.id === "fuel");
+  if (fuel) fuel.label = `Fuel · about ${distanceKm.toLocaleString("en-AU")} km`;
+}
+
+function mapPadding() {
+  return window.innerWidth <= 760
+    ? { top: 110, bottom: 350, left: 45, right: 45 }
+    : { top: 90, bottom: 90, left: 115, right: 390 };
+}
+
+function fitRoute(animated = true) {
+  if (!mapReady || !routeCoordinates.length) return;
+  const bounds = routeCoordinates.reduce((box, coord) => box.extend(coord), new maplibregl.LngLatBounds(routeCoordinates[0], routeCoordinates[0]));
+  roadMap.fitBounds(bounds, { padding: mapPadding(), duration: animated ? 1000 : 0, maxZoom: 8.2 });
+  window.setTimeout(() => roadMap.easeTo({ pitch: 54, bearing: -8, duration: animated ? 700 : 0 }), animated ? 650 : 0);
+}
+
+function addMapLayers() {
+  const firstSymbol = roadMap.getStyle().layers.find(layer => layer.type === "symbol")?.id;
+  roadMap.addSource("satellite-source", {
+    type: "raster",
+    tiles: ["https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/{z}/{y}/{x}.jpg"],
+    tileSize: 256,
+    attribution: "Sentinel-2 cloudless — EOX"
+  });
+  roadMap.addLayer({ id: "satellite", type: "raster", source: "satellite-source", layout: { visibility: "visible" }, paint: { "raster-opacity": .82, "raster-saturation": -.08, "raster-contrast": .12 } }, firstSymbol);
+  roadMap.addSource("terrain-source", { type: "raster-dem", url: "https://tiles.mapterhorn.com/tilejson.json", tileSize: 512 });
+  roadMap.setTerrain({ source: "terrain-source", exaggeration: 1.22 });
+  roadMap.addLayer({ id: "terrain-shade", type: "hillshade", source: "terrain-source", paint: { "hillshade-shadow-color": "#203a2b", "hillshade-highlight-color": "#f5e8c8", "hillshade-exaggeration": .45 } }, firstSymbol);
+
+  roadMap.addSource("route", { type: "geojson", lineMetrics: true, data: routeFeature(routeCoordinates) });
+  roadMap.addSource("route-progress", { type: "geojson", data: routeFeature([routeCoordinates[0], routeCoordinates[0]]) });
+  roadMap.addLayer({ id: "route-casing", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#092b34", "line-width": ["interpolate",["linear"],["zoom"],5,7,11,14], "line-opacity": .92 } });
+  roadMap.addLayer({ id: "route-base", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#fff1d4", "line-width": ["interpolate",["linear"],["zoom"],5,4,11,9], "line-opacity": .96 } });
+  roadMap.addLayer({ id: "route-complete", type: "line", source: "route-progress", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#f17824", "line-width": ["interpolate",["linear"],["zoom"],5,3,11,7], "line-opacity": 1 } });
 }
 
 async function initialiseMap() {
-  drawGrid();
-  try {
-    const response = await fetch("assets/nz.geojson");
-    const feature = await response.json();
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", geometryPath(feature));
-    path.setAttribute("class", "island");
-    islandLayer.appendChild(path);
-  } catch (_) {
-    toast("Map background could not load, but the route still works");
+  const loading = document.getElementById("map-loading");
+  if (typeof maplibregl === "undefined") {
+    loading.innerHTML = "<strong>The 3D map could not start. Check your connection and refresh.</strong>";
+    return;
   }
-  drawTerrain();
-  renderMap();
-  mapReady = true;
-  requestAnimationFrame(() => setCarAtStop(selectedStop));
-}
-
-function drawGrid() {
-  const grid = mapSvg.querySelector(".map-grid");
-  for (let x = 80; x < 760; x += 80) grid.insertAdjacentHTML("beforeend", `<line x1="${x}" y1="0" x2="${x}" y2="720"/>`);
-  for (let y = 80; y < 720; y += 80) grid.insertAdjacentHTML("beforeend", `<line x1="0" y1="${y}" x2="760" y2="${y}"/>`);
-}
-
-function drawTerrain() {
-  const ridges = [
-    [[169.05,-46.05],[169.25,-45.55],[169.45,-45.1],[169.7,-44.65],[169.9,-44.15],[170.15,-43.7]],
-    [[168.65,-45.75],[168.95,-45.25],[169.15,-44.75],[169.45,-44.2],[169.75,-43.75]],
-    [[169.55,-45.65],[169.8,-45.15],[170.05,-44.6],[170.25,-44.15],[170.48,-43.7]]
-  ];
-  terrainLayer.innerHTML = ridges.map(ridge => {
-    const d = ridge.map((coord, index) => { const [x,y] = project(coord); return `${index ? "L":"M"}${x.toFixed(1)},${y.toFixed(1)}`; }).join(" ");
-    return `<path class="terrain-line" d="${d}"/>`;
-  }).join("");
-}
-
-function buildRoutePoints() {
-  routePoints = [];
-  routeStopIndices = [];
-  state.stops.forEach((stop, index) => {
-    routeStopIndices[index] = routePoints.length;
-    routePoints.push(stop.coord);
-    if (stop.id === "milford" && state.stops[index + 1]?.id !== "te-anau") routePoints.push([167.7180, -45.4145]);
+  roadMap = new maplibregl.Map({
+    container: "road-map",
+    style: "https://tiles.openfreemap.org/styles/bright",
+    center: [168.85, -44.82], zoom: 6.3, pitch: 54, bearing: -8,
+    maxPitch: 85, antialias: true, cooperativeGestures: true, attributionControl: false
+  });
+  roadMap.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "top-left");
+  roadMap.addControl(new maplibregl.AttributionControl({ compact: true }), "bottom-right");
+  roadMap.once("load", async () => {
+    await loadRoadRoute();
+    addMapLayers();
+    mapReady = true;
+    activeRouteSignature = routeSignature();
+    renderMapMarkers();
+    renderStopRail();
+    createCarMarker();
+    setCarAtStop(selectedStop);
+    fitRoute(false);
+    renderBudget();
+    loading.classList.add("hidden");
   });
 }
 
-function routePathData() {
-  return routePoints.map((coord, index) => {
-    const [x,y] = project(coord);
-    return `${index ? "L":"M"}${x.toFixed(1)},${y.toFixed(1)}`;
-  }).join(" ");
+function createCarMarker() {
+  const element = document.createElement("div");
+  element.className = "route-car-marker";
+  element.setAttribute("aria-hidden", "true");
+  element.innerHTML = '<img src="assets/orange-landcruiser.webp" alt="">';
+  carImage = element.querySelector("img");
+  carMarker = new maplibregl.Marker({ element, anchor: "center" }).setLngLat(state.stops[selectedStop].coord).addTo(roadMap);
 }
 
-function renderMap() {
-  buildRoutePoints();
-  const d = routePathData();
-  routeLine.setAttribute("d", d);
-  routeShadow.setAttribute("d", d);
-  markerLayer.innerHTML = "";
-  state.stops.forEach((stop, index) => {
-    const [x,y] = project(stop.coord);
-    const marker = document.createElementNS("http://www.w3.org/2000/svg", "g");
-    marker.setAttribute("class", `map-marker${index === selectedStop ? " selected" : ""}`);
-    marker.setAttribute("role", "button");
-    marker.setAttribute("tabindex", "0");
-    marker.setAttribute("aria-label", `Stop ${index + 1}, ${stop.name}`);
-    marker.setAttribute("transform", `translate(${x.toFixed(1)} ${y.toFixed(1)})`);
-    const labelX = x > 590 ? -24 : 24;
-    const anchor = x > 590 ? "end" : "start";
-    const labelY = index === state.stops.length - 1 ? 38 : -23;
-    marker.innerHTML = `<circle class="pin" r="18"></circle><text class="number">${index + 1}</text><text class="place-label" x="${labelX}" y="${labelY}" text-anchor="${anchor}">${index === state.stops.length - 1 ? "RETURN · " : ""}${stop.name.toUpperCase()}</text>`;
-    marker.addEventListener("click", () => selectStop(index, true));
-    marker.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectStop(index, true); } });
-    markerLayer.appendChild(marker);
+function renderMapMarkers() {
+  stopMarkers.forEach(marker => marker.remove());
+  stopMarkers = state.stops.map((stop, index) => {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.className = `route-marker${index === selectedStop ? " selected" : ""}`;
+    element.dataset.label = index === state.stops.length - 1 ? `Return · ${stop.name}` : stop.name;
+    element.setAttribute("aria-label", `Drive to stop ${index + 1}, ${stop.name}`);
+    element.textContent = index + 1;
+    element.addEventListener("click", event => { event.stopPropagation(); selectStop(index, true); });
+    return new maplibregl.Marker({ element, anchor: "bottom" }).setLngLat(stop.coord).addTo(roadMap);
   });
 }
 
-function selectStop(index, animate = false) {
-  if (index < 0 || index >= state.stops.length) return;
-  const previous = currentCarStop;
+function renderStopRail() {
+  const rail = document.getElementById("stop-rail");
+  rail.innerHTML = state.stops.map((stop, index) => `<button class="rail-stop ${index === selectedStop ? "active" : ""}" data-stop="${index}" type="button"><span>${index + 1}</span>${escapeHtml(index === state.stops.length - 1 ? "Return" : stop.name)}</button>`).join("");
+  rail.querySelectorAll("[data-stop]").forEach(button => button.addEventListener("click", () => selectStop(Number(button.dataset.stop), true)));
+}
+
+function updateMarkerSelection() {
+  stopMarkers.forEach((marker, index) => marker.getElement().classList.toggle("selected", index === selectedStop));
+  document.querySelectorAll(".rail-stop").forEach((button, index) => button.classList.toggle("active", index === selectedStop));
+}
+
+function updateProgressLine(routeIndex) {
+  if (!mapReady || !roadMap.getSource("route-progress")) return;
+  const safeIndex = clamp(routeIndex, 0, routeCoordinates.length - 1);
+  const completed = routeCoordinates.slice(0, safeIndex + 1);
+  if (completed.length === 1) completed.push(completed[0]);
+  roadMap.getSource("route-progress").setData(routeFeature(completed));
+  document.getElementById("trip-progress-bar").style.width = `${(safeIndex / Math.max(1, routeCoordinates.length - 1)) * 100}%`;
+}
+
+function focusStop(index, duration = 900) {
+  if (!mapReady) return;
+  roadMap.easeTo({ center: state.stops[index].coord, zoom: index === 2 || index === 4 ? 10 : 9.2, pitch: 63, bearing: index % 2 ? 12 : -14, padding: window.innerWidth <= 760 ? { bottom: 300 } : { right: 330 }, duration });
+}
+
+function setCarAtStop(index) {
+  if (!carMarker || !routeCoordinates.length) return;
+  const routeIndex = routeStopIndices[index] ?? 0;
+  carMarker.setLngLat(routeCoordinates[routeIndex] || state.stops[index].coord);
+  if (carImage) carImage.style.transform = "scaleX(1)";
+  currentCarStop = index;
+  updateProgressLine(routeIndex);
+}
+
+function updateTripHud(kicker, leg) {
+  document.getElementById("trip-kicker").textContent = kicker;
+  document.getElementById("trip-leg").textContent = leg;
+}
+
+function arriveAtStop(index, focus = true) {
   selectedStop = index;
+  currentCarStop = index;
   state.selectedStop = index;
   renderStopSheet();
-  markerLayer.querySelectorAll(".map-marker").forEach((marker, markerIndex) => marker.classList.toggle("selected", markerIndex === index));
-  if (animate && mapReady) animateCar(previous, index);
-  else setCarAtStop(index);
+  updateMarkerSelection();
+  renderStopRail();
+  setCarAtStop(index);
+  const stop = state.stops[index];
+  updateTripHud(`STOP ${index + 1} · ARRIVED`, `${stop.name} · ${stop.activity}`);
+  if (focus) focusStop(index);
   saveState();
 }
 
 function routeSlice(fromStop, toStop) {
-  const from = routeStopIndices[fromStop];
-  const to = routeStopIndices[toStop];
+  const from = routeStopIndices[fromStop] ?? 0;
+  const to = routeStopIndices[toStop] ?? from;
   const step = from <= to ? 1 : -1;
   const points = [];
-  for (let i = from; step > 0 ? i <= to : i >= to; i += step) points.push(project(routePoints[i]));
+  for (let index = from; step > 0 ? index <= to : index >= to; index += step) points.push({ coord: routeCoordinates[index], routeIndex: index });
   return points;
 }
 
-function setCarPosition([x,y], direction = 1, angle = 0) {
-  const rect = mapSvg.getBoundingClientRect();
-  car.style.left = `${(x / 760) * rect.width}px`;
-  car.style.top = `${(y / 720) * rect.height}px`;
-  car.style.transform = `translate(-50%, -82%) rotate(${clamp(angle,-12,12)}deg) scaleX(${direction})`;
-}
-
-function setCarAtStop(index) {
-  const currentIndex = routeStopIndices[index] ?? 0;
-  const point = project(routePoints[currentIndex] || state.stops[index].coord);
-  const previous = project(routePoints[Math.max(0, currentIndex - 1)] || state.stops[index].coord);
-  setCarPosition(point, point[0] >= previous[0] ? 1 : -1, 0);
-  currentCarStop = index;
-}
-
-function animateCar(fromStop, toStop, duration = 950) {
+function animateCar(fromStop, toStop, duration = 2200, serial = animationSerial) {
   return new Promise(resolve => {
     const points = routeSlice(fromStop, toStop);
-    if (points.length < 2) { setCarAtStop(toStop); resolve(); return; }
+    if (points.length < 2) { arriveAtStop(toStop); resolve(true); return; }
     const lengths = [];
     let total = 0;
-    for (let i = 1; i < points.length; i++) {
-      total += Math.hypot(points[i][0] - points[i-1][0], points[i][1] - points[i-1][1]);
+    for (let index = 1; index < points.length; index++) {
+      const a = points[index - 1].coord;
+      const b = points[index].coord;
+      total += Math.hypot((b[0] - a[0]) * .72, b[1] - a[1]);
       lengths.push(total);
     }
+    const destination = state.stops[toStop];
+    const origin = state.stops[fromStop];
+    selectedStop = toStop;
+    renderStopSheet();
+    updateMarkerSelection();
+    renderStopRail();
+    updateTripHud(`DRIVING TO STOP ${toStop + 1}`, `${origin.name} → ${destination.name} · ${destination.drive}`);
+    carMarker.getElement().classList.add("driving");
+    roadMap.easeTo({ center: destination.coord, zoom: 8.3, pitch: 62, bearing: toStop % 2 ? 14 : -14, padding: window.innerWidth <= 760 ? { bottom: 300 } : { right: 330 }, duration: Math.min(1500, duration * .65) });
     const start = performance.now();
     const frame = now => {
+      if (serial !== animationSerial) { carMarker.getElement().classList.remove("driving"); resolve(false); return; }
       const progress = Math.min(1, (now - start) / duration);
-      const eased = 1 - Math.pow(1 - progress, 3);
-      const distance = total * eased;
+      const distance = total * progress;
       let segment = lengths.findIndex(length => length >= distance);
       if (segment < 0) segment = lengths.length - 1;
       const before = segment ? lengths[segment - 1] : 0;
       const segmentLength = lengths[segment] - before || 1;
       const local = (distance - before) / segmentLength;
-      const a = points[segment];
-      const b = points[segment + 1];
-      const point = [a[0] + (b[0]-a[0])*local, a[1] + (b[1]-a[1])*local];
-      const angle = Math.atan2(b[1]-a[1], Math.abs(b[0]-a[0])) * 180 / Math.PI;
-      setCarPosition(point, b[0] >= a[0] ? 1 : -1, angle);
+      const a = points[segment].coord;
+      const b = points[segment + 1].coord;
+      const coord = [a[0] + (b[0] - a[0]) * local, a[1] + (b[1] - a[1]) * local];
+      carMarker.setLngLat(coord);
+      if (carImage) carImage.style.transform = `scaleX(${b[0] >= a[0] ? 1 : -1}) rotate(${clamp((b[1] - a[1]) * 40, -8, 8)}deg)`;
+      updateProgressLine(Math.round(points[segment].routeIndex + local * Math.abs(points[segment + 1].routeIndex - points[segment].routeIndex)));
       if (progress < 1) requestAnimationFrame(frame);
-      else { currentCarStop = toStop; resolve(); }
+      else { carMarker.getElement().classList.remove("driving"); arriveAtStop(toStop); resolve(true); }
     };
     requestAnimationFrame(frame);
   });
+}
+
+async function selectStop(index, animate = false) {
+  if (index < 0 || index >= state.stops.length) return;
+  const previous = currentCarStop;
+  animationSerial += 1;
+  const serial = animationSerial;
+  drivingAll = false;
+  updateDriveButton();
+  if (animate && mapReady && previous !== index) await animateCar(previous, index, 1550, serial);
+  else arriveAtStop(index);
+}
+
+async function refreshRoadRoute() {
+  if (!mapReady) return;
+  document.getElementById("map-loading").classList.remove("hidden");
+  await loadRoadRoute();
+  roadMap.getSource("route").setData(routeFeature(routeCoordinates));
+  activeRouteSignature = routeSignature();
+  renderMapMarkers();
+  renderStopRail();
+  setCarAtStop(selectedStop);
+  fitRoute();
+  document.getElementById("map-loading").classList.add("hidden");
+}
+
+function renderMap() {
+  if (!mapReady) return;
+  if (activeRouteSignature !== routeSignature()) refreshRoadRoute();
+  else { renderMapMarkers(); renderStopRail(); setCarAtStop(selectedStop); }
 }
 
 function renderStopSheet() {
@@ -482,26 +599,50 @@ function addPresetStop(key) {
 }
 
 async function driveWholeRoute() {
-  if (drivingAll) return;
-  drivingAll = true;
-  const button = document.getElementById("drive-route");
-  button.disabled = true; button.textContent = "Road trip in progress…";
-  selectStop(0, true);
-  for (let index = 1; index < state.stops.length; index++) {
-    selectedStop = index;
-    renderStopSheet();
-    markerLayer.querySelectorAll(".map-marker").forEach((marker, markerIndex) => marker.classList.toggle("selected", markerIndex === index));
-    await animateCar(index - 1, index, 750);
-    await new Promise(resolve => setTimeout(resolve, 140));
+  if (drivingAll) {
+    drivingAll = false;
+    animationSerial += 1;
+    updateDriveButton();
+    updateTripHud("TRIP PAUSED", `${state.stops[currentCarStop].name} · choose any stop to continue`);
+    return;
   }
-  saveState(); drivingAll = false; button.disabled = false; button.textContent = "Drive the route";
+  animationSerial += 1;
+  const serial = animationSerial;
+  drivingAll = true;
+  updateDriveButton();
+  arriveAtStop(0, true);
+  await new Promise(resolve => setTimeout(resolve, 900));
+  for (let index = 1; index < state.stops.length; index++) {
+    if (!drivingAll || serial !== animationSerial) return;
+    const completed = await animateCar(index - 1, index, 2300, serial);
+    if (!completed || !drivingAll) return;
+    await new Promise(resolve => setTimeout(resolve, 950));
+  }
+  saveState();
+  drivingAll = false;
+  updateDriveButton();
+  updateTripHud("LOOP COMPLETE", "Queenstown · fourbie parked, nightlife unlocked");
+  fitRoute();
   toast("Fourbie made it back to Queenstown");
+}
+
+function updateDriveButton() {
+  const button = document.getElementById("drive-route");
+  button.innerHTML = drivingAll ? "<span>■</span> Stop the trip" : "<span>▶</span> Start the trip";
+}
+
+function toggleMapStyle() {
+  if (!mapReady || !roadMap.getLayer("satellite")) return;
+  satelliteVisible = !satelliteVisible;
+  roadMap.setLayoutProperty("satellite", "visibility", satelliteVisible ? "visible" : "none");
+  document.getElementById("map-style").textContent = satelliteVisible ? "Road map" : "Satellite view";
+  toast(satelliteVisible ? "Satellite terrain on" : "Road map on");
 }
 
 function showView(viewName) {
   document.querySelectorAll(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.view === viewName));
   document.querySelectorAll(".view").forEach(view => { const active = view.id === `view-${viewName}`; view.hidden = !active; view.classList.toggle("active", active); });
-  if (viewName === "map") requestAnimationFrame(() => setCarAtStop(selectedStop));
+  if (viewName === "map") requestAnimationFrame(() => { if (mapReady) { roadMap.resize(); setCarAtStop(selectedStop); } });
 }
 
 async function sharePlan() {
@@ -545,6 +686,10 @@ function renderAll() {
 document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => showView(tab.dataset.view)));
 document.getElementById("share-plan").addEventListener("click", sharePlan);
 document.getElementById("drive-route").addEventListener("click", driveWholeRoute);
+document.getElementById("fit-route").addEventListener("click", () => fitRoute());
+document.getElementById("map-style").addEventListener("click", toggleMapStyle);
+document.getElementById("previous-stop").addEventListener("click", () => selectStop(Math.max(0, currentCarStop - 1), true));
+document.getElementById("next-stop").addEventListener("click", () => selectStop(Math.min(state.stops.length - 1, currentCarStop + 1), true));
 document.getElementById("edit-stop").addEventListener("click", openEditor);
 document.getElementById("stop-status").addEventListener("click", () => {
   const order = ["considering", "planned", "booked"];
@@ -563,7 +708,7 @@ document.getElementById("add-stop-form").addEventListener("submit", event => {
 });
 document.getElementById("add-stay").addEventListener("click", addStayOption);
 document.getElementById("buffer-range").addEventListener("input", event => { state.buffer = Number(event.target.value); saveState(); updateBudgetTotals(); });
-window.addEventListener("resize", () => { if (mapReady) setCarAtStop(currentCarStop); });
+window.addEventListener("resize", () => { if (mapReady) roadMap.resize(); });
 
 renderStopSheet();
 renderRoadbook();
